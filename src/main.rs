@@ -2,9 +2,9 @@ mod db;
 mod legacy;
 mod time;
 
-use crate::db::{Db, Entry, Query};
+use crate::db::{Db, Entry, ExitFilter, Query};
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::{BufRead, ErrorKind, IsTerminal, Read, Write};
 use std::path::PathBuf;
 
@@ -22,47 +22,9 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Record one command. Reads the command from arguments, or from stdin when none are given.
-    Log {
-        /// Exit status of the command.
-        #[arg(long, allow_hyphen_values = true, default_value_t = 0)]
-        exit_code: i64,
-        /// Directory the command ran in. Defaults to the current directory.
-        #[arg(long, value_name = "DIR")]
-        cwd: Option<PathBuf>,
-        /// Shell session identifier; duplicate suppression is scoped to it.
-        #[arg(long, env = "CLI_HISTORY_SESSION")]
-        session: Option<String>,
-        /// Host the command ran on.
-        #[arg(long, env = "HOSTNAME")]
-        host: Option<String>,
-        /// Wall clock runtime in milliseconds.
-        #[arg(long, value_name = "MS")]
-        duration_ms: Option<i64>,
-        #[arg(trailing_var_arg = true)]
-        command: Vec<String>,
-    },
+    Log(LogArgs),
     /// Print recorded commands, newest first.
-    Search {
-        /// Substring the command must contain.
-        query: Option<String>,
-        /// Restrict to a directory. `.` resolves to the current directory.
-        #[arg(long, value_name = "DIR")]
-        cwd: Option<PathBuf>,
-        /// Restrict to a shell session.
-        #[arg(long)]
-        session: Option<String>,
-        /// Only commands newer than this: 30m, 12h, 7d, 2w or 2025-12-01.
-        #[arg(long, value_name = "WHEN")]
-        since: Option<String>,
-        /// Only commands that exited non-zero.
-        #[arg(long)]
-        failed: bool,
-        #[arg(long, default_value_t = 50)]
-        limit: i64,
-        /// Emit `timestamp \t cwd \t exit_code \t command`, the legacy log format.
-        #[arg(long)]
-        tsv: bool,
-    },
+    Search(SearchArgs),
     /// Ingest legacy plaintext logs (`~/.logs/bash-history-*.log`). Idempotent.
     Import {
         /// Files to read. Reads stdin when omitted or when given `-`.
@@ -71,8 +33,84 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Run a SQL statement against the database. Read-only unless `--write` is given.
+    Sql {
+        /// The statement. Read from stdin when omitted.
+        statement: Option<String>,
+        /// Print column names as the first row.
+        #[arg(long)]
+        header: bool,
+        /// Open the database for writing.
+        #[arg(long)]
+        write: bool,
+    },
     /// Print the database path.
     Path,
+}
+
+#[derive(Debug, Args)]
+struct LogArgs {
+    /// Exit status of the command.
+    #[arg(long, allow_hyphen_values = true, default_value_t = 0)]
+    exit_code: i64,
+    /// Directory the command ran in. Defaults to the current directory.
+    #[arg(long, value_name = "DIR")]
+    cwd: Option<PathBuf>,
+    /// Shell session identifier; duplicate suppression is scoped to it.
+    #[arg(long, env = "CLI_HISTORY_SESSION")]
+    session: Option<String>,
+    /// Host the command ran on.
+    #[arg(long, env = "HOSTNAME")]
+    host: Option<String>,
+    /// Wall clock runtime in milliseconds.
+    #[arg(long, value_name = "MS")]
+    duration_ms: Option<i64>,
+    #[arg(trailing_var_arg = true)]
+    command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct SearchArgs {
+    /// Substring the command must contain.
+    query: Option<String>,
+    /// Restrict to a directory. `.` resolves to the current directory.
+    #[arg(long, value_name = "DIR")]
+    cwd: Option<PathBuf>,
+    /// Restrict to a shell session.
+    #[arg(long)]
+    session: Option<String>,
+    /// Only commands newer than this: 30m, 12h, 7d, 2w or 2025-12-01.
+    #[arg(long, value_name = "WHEN")]
+    since: Option<String>,
+    /// Only commands with this exit status.
+    #[arg(long, value_name = "N", allow_hyphen_values = true)]
+    exit_code: Option<i64>,
+    /// Only commands that exited non-zero.
+    #[arg(long, conflicts_with_all = ["exit_code", "succeeded"])]
+    failed: bool,
+    /// Shorthand for `--exit-code 0`.
+    #[arg(long, conflicts_with = "exit_code")]
+    succeeded: bool,
+    /// Collapse repeated command lines, keeping the most recent occurrence.
+    #[arg(long)]
+    unique: bool,
+    #[arg(long, default_value_t = 50)]
+    limit: i64,
+    #[arg(long, value_enum, default_value_t = Format::Human)]
+    format: Format,
+    /// Separate records with NUL instead of newline, for `fzf --read0`.
+    #[arg(long = "null", short = '0')]
+    null: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Format {
+    /// `timestamp  exit  duration  cwd  command`
+    Human,
+    /// `timestamp \t cwd \t exit_code \t command`, the legacy log format
+    Tsv,
+    /// The command line only
+    Command,
 }
 
 fn main() -> Result<()> {
@@ -84,81 +122,52 @@ fn main() -> Result<()> {
 
     match cli.command {
         Command::Path => println!("{}", path.display()),
-        Command::Log {
-            exit_code,
-            cwd,
-            session,
-            host,
-            duration_ms,
-            command,
-        } => log(&path, exit_code, cwd, session, host, duration_ms, command)?,
-        Command::Search {
-            query,
-            cwd,
-            session,
-            since,
-            failed,
-            limit,
-            tsv,
-        } => search(&path, query, cwd, session, since, failed, limit, tsv)?,
+        Command::Log(args) => log(&path, args)?,
+        Command::Search(args) => search(&path, args)?,
         Command::Import { paths, dry_run } => import(&path, paths, dry_run)?,
+        Command::Sql {
+            statement,
+            header,
+            write,
+        } => sql(&path, statement, header, write)?,
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn log(
-    path: &std::path::Path,
-    exit_code: i64,
-    cwd: Option<PathBuf>,
-    session: Option<String>,
-    host: Option<String>,
-    duration_ms: Option<i64>,
-    command: Vec<String>,
-) -> Result<()> {
-    let command = if command.is_empty() {
+fn log(path: &std::path::Path, args: LogArgs) -> Result<()> {
+    let command = if args.command.is_empty() {
         let mut buffer = String::new();
         std::io::stdin()
             .read_to_string(&mut buffer)
             .context("reading command from stdin")?;
         buffer
     } else {
-        command.join(" ")
+        args.command.join(" ")
     };
     let command = command.trim();
     if command.is_empty() {
         return Ok(());
     }
 
-    let cwd = match cwd {
+    let cwd = match args.cwd {
         Some(cwd) => cwd,
         None => std::env::current_dir().context("resolving current directory")?,
     };
 
     Db::open(path)?.insert(&Entry {
         ts_ms: time::now_ms(),
-        session: non_empty(session),
-        host: non_empty(host),
+        session: non_empty(args.session),
+        host: non_empty(args.host),
         cwd: cwd.to_string_lossy().into_owned(),
-        exit_code,
-        duration_ms,
+        exit_code: args.exit_code,
+        duration_ms: args.duration_ms,
         command: command.to_string(),
     })?;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn search(
-    path: &std::path::Path,
-    query: Option<String>,
-    cwd: Option<PathBuf>,
-    session: Option<String>,
-    since: Option<String>,
-    failed: bool,
-    limit: i64,
-    tsv: bool,
-) -> Result<()> {
-    let cwd = match cwd {
+fn search(path: &std::path::Path, args: SearchArgs) -> Result<()> {
+    let cwd = match args.cwd {
         Some(cwd) => Some(
             std::fs::canonicalize(&cwd)
                 .with_context(|| format!("resolving {}", cwd.display()))?
@@ -167,40 +176,54 @@ fn search(
         ),
         None => None,
     };
-    let since_ms = match since {
+    let since_ms = match args.since {
         Some(since) => Some(time::parse_since(&since, time::now_ms())?),
         None => None,
     };
+    let exit = if args.failed {
+        ExitFilter::NonZero
+    } else if args.succeeded {
+        ExitFilter::Exactly(0)
+    } else {
+        match args.exit_code {
+            Some(code) => ExitFilter::Exactly(code),
+            None => ExitFilter::Any,
+        }
+    };
 
     let entries = Db::open(path)?.search(&Query {
-        text: query,
+        text: args.query,
         cwd,
-        session,
+        session: args.session,
         since_ms,
-        failed_only: failed,
-        limit,
+        exit,
+        unique: args.unique,
+        limit: args.limit,
     })?;
 
+    let separator = if args.null { '\0' } else { '\n' };
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
     for entry in &entries {
         let ts = time::format_ms(entry.ts_ms, time::LEGACY_TS)?;
-        let written = if tsv {
-            writeln!(
+        let written = match args.format {
+            Format::Command => write!(out, "{}{separator}", entry.command),
+            Format::Tsv => write!(
                 out,
-                "{ts}\t{}\t{}\t{}",
+                "{ts}\t{}\t{}\t{}{separator}",
                 entry.cwd, entry.exit_code, entry.command
-            )
-        } else {
-            let duration = entry
-                .duration_ms
-                .map(time::format_duration)
-                .unwrap_or_else(|| "-".to_string());
-            writeln!(
-                out,
-                "{ts}  {:>3}  {duration:>7}  {}  {}",
-                entry.exit_code, entry.cwd, entry.command
-            )
+            ),
+            Format::Human => {
+                let duration = entry
+                    .duration_ms
+                    .map(time::format_duration)
+                    .unwrap_or_else(|| "-".to_string());
+                write!(
+                    out,
+                    "{ts}  {:>3}  {duration:>7}  {}  {}{separator}",
+                    entry.exit_code, entry.cwd, entry.command
+                )
+            }
         };
         if let Err(error) = written {
             // `cli-history search | head` closes the pipe early; that is not a failure.
@@ -283,6 +306,78 @@ fn import(path: &std::path::Path, paths: Vec<PathBuf>, dry_run: bool) -> Result<
     Ok(())
 }
 
+fn sql(path: &std::path::Path, statement: Option<String>, header: bool, write: bool) -> Result<()> {
+    let statement = match statement {
+        Some(statement) => statement,
+        None => {
+            let mut buffer = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buffer)
+                .context("reading statement from stdin")?;
+            buffer
+        }
+    };
+    if statement.trim().is_empty() {
+        anyhow::bail!("no statement given");
+    }
+
+    // Writing opens through the normal path so migrations have run and the caller
+    // is looking at the current schema.
+    let database = if write {
+        Db::open(path)?
+    } else {
+        Db::open_read_only(path)?
+    };
+
+    let stdout = std::io::stdout();
+    let mut sink = TsvSink {
+        out: std::io::BufWriter::new(stdout.lock()),
+        header,
+        broken_pipe: false,
+    };
+    let result = db::run_sql(&database, &statement, &mut sink);
+    if sink.broken_pipe {
+        return Ok(());
+    }
+    result?;
+    sink.out.flush().or_else(ignore_broken_pipe)?;
+    Ok(())
+}
+
+struct TsvSink<W: Write> {
+    out: W,
+    header: bool,
+    broken_pipe: bool,
+}
+
+impl<W: Write> TsvSink<W> {
+    fn write_record(&mut self, values: &[String]) -> Result<()> {
+        match writeln!(self.out, "{}", values.join("\t")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => {
+                self.broken_pipe = true;
+                // Returning an error is the only way to stop mid-stream; the flag
+                // tells the caller it was a closed pipe rather than a real failure.
+                Err(anyhow::anyhow!("broken pipe"))
+            }
+            Err(error) => Err(error).context("writing results"),
+        }
+    }
+}
+
+impl<W: Write> db::SqlSink for TsvSink<W> {
+    fn columns(&mut self, columns: &[String]) -> Result<()> {
+        if self.header {
+            self.write_record(columns)?;
+        }
+        Ok(())
+    }
+
+    fn row(&mut self, values: &[String]) -> Result<()> {
+        self.write_record(values)
+    }
+}
+
 fn ignore_broken_pipe(error: std::io::Error) -> Result<()> {
     if error.kind() == ErrorKind::BrokenPipe {
         Ok(())
@@ -309,16 +404,36 @@ mod tests {
     fn negative_exit_codes_are_arguments_not_flags() {
         let cli = Cli::parse_from(["cli-history", "log", "--exit-code", "-1", "--", "ls", "-la"]);
         match cli.command {
-            Command::Log {
-                exit_code,
-                duration_ms,
-                command,
-                ..
-            } => {
-                assert_eq!(exit_code, -1);
-                assert_eq!(duration_ms, None);
-                assert_eq!(command, vec!["ls", "-la"]);
+            Command::Log(args) => {
+                assert_eq!(args.exit_code, -1);
+                assert_eq!(args.duration_ms, None);
+                assert_eq!(args.command, vec!["ls", "-la"]);
             }
+            other => panic!("unexpected subcommand: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exit_status_filters_are_mutually_exclusive() {
+        for conflicting in [
+            vec!["--failed", "--succeeded"],
+            vec!["--failed", "--exit-code", "0"],
+            vec!["--succeeded", "--exit-code", "0"],
+        ] {
+            let mut argv = vec!["cli-history", "search"];
+            argv.extend(conflicting.iter().copied());
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "expected conflict for {conflicting:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_search_exit_codes_are_arguments_not_flags() {
+        let cli = Cli::parse_from(["cli-history", "search", "--exit-code", "-1"]);
+        match cli.command {
+            Command::Search(args) => assert_eq!(args.exit_code, Some(-1)),
             other => panic!("unexpected subcommand: {other:?}"),
         }
     }

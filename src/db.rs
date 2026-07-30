@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, ToSql};
+use rusqlite::types::ValueRef;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, ToSql};
 use std::path::{Path, PathBuf};
 
 const SCHEMA_VERSION: i64 = 2;
@@ -16,13 +17,23 @@ pub struct Entry {
     pub command: String,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ExitFilter {
+    #[default]
+    Any,
+    Exactly(i64),
+    NonZero,
+}
+
 #[derive(Debug, Default)]
 pub struct Query {
     pub text: Option<String>,
     pub cwd: Option<String>,
     pub session: Option<String>,
     pub since_ms: Option<i64>,
-    pub failed_only: bool,
+    pub exit: ExitFilter,
+    /// Collapse repeated command lines, keeping the most recent occurrence.
+    pub unique: bool,
     pub limit: i64,
 }
 
@@ -51,6 +62,15 @@ impl Db {
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         Self::prepare(conn)
+    }
+
+    /// Opens an existing database without the ability to write to it, and without
+    /// running migrations. For ad hoc queries.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("opening {} read-only", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Self { conn })
     }
 
     #[cfg(test)]
@@ -171,10 +191,14 @@ impl Db {
 
     /// Newest match first.
     pub fn search(&self, query: &Query) -> Result<Vec<Entry>> {
-        let mut sql = String::from(
-            "SELECT ts_ms, session, host, cwd, exit_code, duration_ms, command
-             FROM commands WHERE 1 = 1",
-        );
+        let mut sql =
+            String::from("SELECT ts_ms, session, host, cwd, exit_code, duration_ms, command");
+        if query.unique {
+            // SQLite resolves the bare columns above from the row holding this
+            // maximum, which is what makes "most recent occurrence" correct.
+            sql.push_str(", MAX(id)");
+        }
+        sql.push_str(" FROM commands WHERE 1 = 1");
         let mut binds: Vec<Box<dyn ToSql>> = Vec::new();
 
         if let Some(text) = &query.text {
@@ -198,10 +222,20 @@ impl Db {
             sql.push_str(&(binds.len() + 1).to_string());
             binds.push(Box::new(since_ms));
         }
-        if query.failed_only {
-            sql.push_str(" AND exit_code != 0");
+        match query.exit {
+            ExitFilter::Any => {}
+            ExitFilter::Exactly(code) => {
+                sql.push_str(" AND exit_code = ?");
+                sql.push_str(&(binds.len() + 1).to_string());
+                binds.push(Box::new(code));
+            }
+            ExitFilter::NonZero => sql.push_str(" AND exit_code != 0"),
         }
-        sql.push_str(" ORDER BY id DESC LIMIT ?");
+        if query.unique {
+            sql.push_str(" GROUP BY command ORDER BY MAX(id) DESC LIMIT ?");
+        } else {
+            sql.push_str(" ORDER BY id DESC LIMIT ?");
+        }
         sql.push_str(&(binds.len() + 1).to_string());
         binds.push(Box::new(query.limit.max(1)));
 
@@ -220,6 +254,53 @@ impl Db {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("reading search results")
+    }
+}
+
+/// Receives the result of an ad hoc statement, a row at a time.
+pub trait SqlSink {
+    fn columns(&mut self, columns: &[String]) -> Result<()>;
+    fn row(&mut self, values: &[String]) -> Result<()>;
+}
+
+/// Runs a caller supplied statement, streaming rendered rows into `sink`.
+pub fn run_sql(db: &Db, sql: &str, sink: &mut dyn SqlSink) -> Result<()> {
+    let mut statement = db.conn.prepare(sql).context("preparing statement")?;
+    let columns: Vec<String> = statement
+        .column_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    sink.columns(&columns)?;
+
+    let mut rows = statement.query([]).context("running statement")?;
+    let mut rendered = Vec::with_capacity(columns.len());
+    while let Some(row) = rows.next().context("reading row")? {
+        rendered.clear();
+        for index in 0..columns.len() {
+            rendered.push(render_value(row.get_ref(index)?));
+        }
+        sink.row(&rendered)?;
+    }
+    Ok(())
+}
+
+fn render_value(value: ValueRef<'_>) -> String {
+    match value {
+        ValueRef::Null => String::new(),
+        ValueRef::Integer(number) => number.to_string(),
+        ValueRef::Real(number) => number.to_string(),
+        ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        ValueRef::Blob(bytes) => {
+            let mut hex = String::with_capacity(bytes.len() * 2 + 3);
+            hex.push_str("x'");
+            for byte in bytes {
+                use std::fmt::Write;
+                let _ = write!(hex, "{byte:02x}");
+            }
+            hex.push('\'');
+            hex
+        }
     }
 }
 
@@ -347,12 +428,39 @@ mod tests {
 
         let failures = db
             .search(&Query {
-                failed_only: true,
+                exit: ExitFilter::NonZero,
                 limit: 10,
                 ..Query::default()
             })
             .unwrap();
         assert_eq!(failures, vec![failed]);
+
+        let succeeded = db
+            .search(&Query {
+                exit: ExitFilter::Exactly(0),
+                limit: 10,
+                ..Query::default()
+            })
+            .unwrap();
+        assert_eq!(commands(&succeeded), vec!["cargo test", "git status"]);
+
+        let exactly_101 = db
+            .search(&Query {
+                exit: ExitFilter::Exactly(101),
+                limit: 10,
+                ..Query::default()
+            })
+            .unwrap();
+        assert_eq!(commands(&exactly_101), vec!["cargo build"]);
+
+        let exactly_7 = db
+            .search(&Query {
+                exit: ExitFilter::Exactly(7),
+                limit: 10,
+                ..Query::default()
+            })
+            .unwrap();
+        assert!(exactly_7.is_empty());
 
         let limited = db
             .search(&Query {
@@ -414,6 +522,54 @@ mod tests {
     }
 
     #[test]
+    fn unique_keeps_the_most_recent_occurrence() {
+        let db = Db::open_in_memory().unwrap();
+        for e in [
+            entry(10, "/tmp", "make"),
+            entry(20, "/tmp", "git status"),
+            entry(30, "/var", "make"),
+            entry(40, "/tmp", "ls"),
+        ] {
+            db.insert(&e).unwrap();
+        }
+
+        let found = db
+            .search(&Query {
+                unique: true,
+                limit: 10,
+                ..Query::default()
+            })
+            .unwrap();
+        assert_eq!(commands(&found), vec!["ls", "make", "git status"]);
+        // The surviving `make` row is the newer one, from /var.
+        assert_eq!(found[1].cwd, "/var");
+        assert_eq!(found[1].ts_ms, 30);
+    }
+
+    #[test]
+    fn unique_respects_the_other_filters() {
+        let db = Db::open_in_memory().unwrap();
+        let mut failed = entry(30, "/tmp", "make");
+        failed.exit_code = 2;
+        for e in [entry(10, "/tmp", "make"), entry(20, "/var", "ls"), failed] {
+            db.insert(&e).unwrap();
+        }
+
+        let found = db
+            .search(&Query {
+                unique: true,
+                exit: ExitFilter::Exactly(0),
+                cwd: Some("/tmp".into()),
+                limit: 10,
+                ..Query::default()
+            })
+            .unwrap();
+        assert_eq!(commands(&found), vec!["make"]);
+        assert_eq!(found[0].exit_code, 0);
+        assert_eq!(found[0].ts_ms, 10);
+    }
+
+    #[test]
     fn upgrades_a_version_1_database() {
         let dir = std::env::temp_dir().join(format!("cli-history-v1-{}", std::process::id()));
         let path = dir.join("history.db");
@@ -451,6 +607,92 @@ mod tests {
         assert_eq!(found[0].duration_ms, Some(12));
         // Rows written before the migration have no duration.
         assert_eq!(found[1].duration_ms, None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    struct Collector {
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+    }
+
+    impl SqlSink for Collector {
+        fn columns(&mut self, columns: &[String]) -> Result<()> {
+            self.columns = columns.to_vec();
+            Ok(())
+        }
+
+        fn row(&mut self, values: &[String]) -> Result<()> {
+            self.rows.push(values.to_vec());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn runs_ad_hoc_statements() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert(&entry(10, "/tmp", "ls")).unwrap();
+        let mut sessionless = entry(20, "/var", "make");
+        sessionless.session = None;
+        sessionless.duration_ms = None;
+        db.insert(&sessionless).unwrap();
+
+        let mut collector = Collector {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        };
+        run_sql(
+            &db,
+            "SELECT cwd, session, duration_ms, exit_code / 2.0 AS half
+             FROM commands ORDER BY id",
+            &mut collector,
+        )
+        .unwrap();
+
+        assert_eq!(collector.columns, ["cwd", "session", "duration_ms", "half"]);
+        assert_eq!(
+            collector.rows,
+            vec![
+                vec!["/tmp", "s1", "12", "0"],
+                // NULL renders as the empty string.
+                vec!["/var", "", "", "0"],
+            ]
+        );
+    }
+
+    #[test]
+    fn ad_hoc_statement_errors_surface() {
+        let db = Db::open_in_memory().unwrap();
+        let mut collector = Collector {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        };
+        assert!(run_sql(&db, "SELECT nope FROM commands", &mut collector).is_err());
+        assert!(run_sql(&db, "not sql at all", &mut collector).is_err());
+    }
+
+    #[test]
+    fn read_only_connections_reject_writes() {
+        let dir = std::env::temp_dir().join(format!("cli-history-ro-{}", std::process::id()));
+        let path = dir.join("history.db");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        {
+            let db = Db::open(&path).unwrap();
+            db.insert(&entry(10, "/tmp", "ls")).unwrap();
+        }
+
+        let db = Db::open_read_only(&path).unwrap();
+        let mut collector = Collector {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        };
+        run_sql(&db, "SELECT count(*) FROM commands", &mut collector).unwrap();
+        assert_eq!(collector.rows, vec![vec!["1"]]);
+
+        let error = run_sql(&db, "DELETE FROM commands", &mut collector).unwrap_err();
+        let chain = format!("{error:#}");
+        assert!(chain.contains("readonly"), "unexpected error: {chain}");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

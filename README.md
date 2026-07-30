@@ -64,22 +64,73 @@ cli-history search                       # 50 most recent
 cli-history search cargo --since 7d      # substring match, last week
 cli-history search --cwd . --limit 200   # this directory only
 cli-history search --failed --since 12h  # non-zero exits
-cli-history search --tsv | fzf           # legacy tab-delimited fields
+cli-history search --exit-code 130       # interrupted commands
+cli-history search --succeeded --unique  # deduplicated, exit 0 only
+cli-history search --format tsv          # legacy tab-delimited fields
 ```
 
-The default output is `timestamp  exit  duration  cwd  command`. `--tsv` stays at
-the four legacy fields (`timestamp \t cwd \t exit_code \t command`) so existing
-consumers of the plaintext logs keep working.
+`--format` selects the output shape:
+
+| value     | output                                            |
+| --------- | ------------------------------------------------- |
+| `human`   | `timestamp  exit  duration  cwd  command`, default |
+| `tsv`     | `timestamp \t cwd \t exit_code \t command`, the legacy log format |
+| `command` | the command line only                             |
+
+`--unique` collapses repeated command lines to their most recent occurrence,
+applied after the other filters. `--null` (`-0`) separates records with NUL so
+commands containing newlines survive a pipe into `fzf --read0`.
+
+Exit status filtering has three mutually exclusive forms: `--exit-code N` for an
+exact status, `--succeeded` as shorthand for `--exit-code 0`, and `--failed` for
+anything non-zero, which no single `N` expresses. A command killed by a signal
+records the shell's status for it, so Ctrl-C shows up as `--exit-code 130` and is
+also matched by `--failed`.
+
+The `Ctrl-E`, `Ctrl-F` and `Ctrl-G` fzf pickers in `../functions.sh` are built on
+this:
+
+```sh
+cli-history search --format command --unique --null --succeeded --cwd . \
+  | fzf --read0 +m
+```
 
 `--since` accepts `45s`, `30m`, `12h`, `7d`, `2w`, `2025-12-01` or
 `2025-12-01T09:30:00`. Absolute values are interpreted in the local time zone.
 
-Ingest the legacy logs (safe to re-run; existing rows are skipped):
+## Ad hoc queries
+
+`sql` runs a statement and prints tab-separated rows, streaming so a `| head` on a
+big result stops early:
+
+```sh
+cli-history sql --header "SELECT command, count(*) AS n, avg(duration_ms) AS avg_ms
+                          FROM commands GROUP BY command ORDER BY n DESC LIMIT 20"
+echo 'SELECT count(*) FROM commands' | cli-history sql
+```
+
+The statement can also come from stdin. The database is opened read-only, so a
+typo that writes fails instead of damaging the history. `--write` opens it
+normally, going through migrations first:
+
+```sh
+cli-history sql --write "DELETE FROM commands WHERE command LIKE 'kubectl%'"
+```
+
+NULL renders as an empty field and blobs as `x'..'`. Exit status is non-zero on a
+SQL error, with the SQLite message in the cause chain.
+
+## Importing the legacy logs
+
+Safe to re-run; existing rows are skipped:
 
 ```sh
 cli-history import ~/.logs/bash-history-*.log
 cli-history import --dry-run ~/.logs/bash-history-2025-12-03.log
 ```
+
+`cli-history path` prints the database location if you would rather point
+`sqlite3` at it directly.
 
 ## Development
 
