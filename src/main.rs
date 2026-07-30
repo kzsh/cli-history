@@ -94,8 +94,12 @@ struct SearchArgs {
     /// Collapse repeated command lines, keeping the most recent occurrence.
     #[arg(long)]
     unique: bool,
+    /// Maximum rows to print.
     #[arg(long, default_value_t = 50)]
     limit: i64,
+    /// Print every match, ignoring --limit.
+    #[arg(long, conflicts_with = "limit")]
+    all: bool,
     #[arg(long, value_enum, default_value_t = Format::Human)]
     format: Format,
     /// Separate records with NUL instead of newline, for `fzf --read0`.
@@ -198,7 +202,7 @@ fn search(path: &std::path::Path, args: SearchArgs) -> Result<()> {
         since_ms,
         exit,
         unique: args.unique,
-        limit: args.limit,
+        limit: if args.all { None } else { Some(args.limit) },
     })?;
 
     let separator = if args.null { '\0' } else { '\n' };
@@ -443,6 +447,16 @@ mod tests {
         let cli = Cli::parse_from(["cli-history", "search", "--exit-code", "-1"]);
         match cli.command {
             Command::Search(args) => assert_eq!(args.exit_code, Some(-1)),
+            other => panic!("unexpected subcommand: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn all_and_limit_are_mutually_exclusive() {
+        assert!(Cli::try_parse_from(["cli-history", "search", "--all", "--limit", "10"]).is_err());
+        let cli = Cli::parse_from(["cli-history", "search", "--all"]);
+        match cli.command {
+            Command::Search(args) => assert!(args.all),
             other => panic!("unexpected subcommand: {other:?}"),
         }
     }

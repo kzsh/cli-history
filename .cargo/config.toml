@@ -1,0 +1,20 @@
+# Build flags for the bundled SQLite amalgamation. Recorded here rather than
+# passed by hand so every build is identical.
+#
+# Only unused subsystems are removed: full text search, R-tree, extension
+# loading, the deprecated API surface, UTF-16 entry points and SOUNDEX. Nothing
+# here caps table sizes, row counts, expression depth or query complexity, and
+# STAT4 stays enabled because the query planner uses it.
+[env]
+LIBSQLITE3_FLAGS = """
+-USQLITE_ENABLE_FTS3 \
+-USQLITE_ENABLE_FTS3_PARENTHESIS \
+-USQLITE_ENABLE_FTS5 \
+-USQLITE_ENABLE_RTREE \
+-USQLITE_SOUNDEX \
+-USQLITE_ENABLE_LOAD_EXTENSION \
+-DSQLITE_OMIT_LOAD_EXTENSION \
+-DSQLITE_OMIT_DEPRECATED \
+-DSQLITE_OMIT_UTF16 \
+-DSQLITE_UNTESTABLE \
+"""

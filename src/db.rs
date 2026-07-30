@@ -35,7 +35,8 @@ pub struct Query {
     pub exit: ExitFilter,
     /// Collapse repeated command lines, keeping the most recent occurrence.
     pub unique: bool,
-    pub limit: i64,
+    /// Maximum rows to return. `None` returns every match.
+    pub limit: Option<i64>,
 }
 
 /// `${XDG_DATA_HOME:-$HOME/.local/share}/cli-history/history.db`.
@@ -154,6 +155,8 @@ impl Db {
     /// Inserts `entry` unless it repeats the previous command of the same session.
     /// Returns whether a row was written.
     pub fn insert(&self, entry: &Entry) -> Result<bool> {
+        // Insertion order is the right notion here: what did this shell run last,
+        // regardless of the timestamps of anything backfilled since.
         let previous: Option<(String, String)> = self
             .conn
             .query_row(
@@ -223,8 +226,10 @@ impl Db {
             String::from("SELECT ts_ms, session, host, cwd, exit_code, duration_ms, command");
         if query.unique {
             // SQLite resolves the bare columns above from the row holding this
-            // maximum, which is what makes "most recent occurrence" correct.
-            sql.push_str(", MAX(id)");
+            // maximum, which is what makes "most recent occurrence" correct. Only
+            // one min/max aggregate may appear or that guarantee is lost, so this
+            // is the sole aggregate in the query.
+            sql.push_str(", MAX(ts_ms)");
         }
         sql.push_str(" FROM commands WHERE 1 = 1");
         let mut binds: Vec<Box<dyn ToSql>> = Vec::new();
@@ -261,13 +266,16 @@ impl Db {
             // comparisons against NULL are never true.
             ExitFilter::NonZero => sql.push_str(" AND exit_code != 0"),
         }
+        // Ordered by when the command ran, not by when the row was written, so
+        // imported or otherwise backfilled history sorts into its rightful place.
         if query.unique {
-            sql.push_str(" GROUP BY command ORDER BY MAX(id) DESC LIMIT ?");
+            sql.push_str(" GROUP BY command ORDER BY MAX(ts_ms) DESC, command ASC LIMIT ?");
         } else {
-            sql.push_str(" ORDER BY id DESC LIMIT ?");
+            sql.push_str(" ORDER BY ts_ms DESC, id DESC LIMIT ?");
         }
         sql.push_str(&(binds.len() + 1).to_string());
-        binds.push(Box::new(query.limit.max(1)));
+        // SQLite treats a negative LIMIT as unbounded.
+        binds.push(Box::new(query.limit.unwrap_or(-1)));
 
         let mut statement = self.conn.prepare(&sql)?;
         let binds: Vec<&dyn ToSql> = binds.iter().map(|bind| bind.as_ref()).collect();
@@ -368,7 +376,7 @@ mod tests {
 
         let found = db
             .search(&Query {
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -388,7 +396,7 @@ mod tests {
 
         let found = db
             .search(&Query {
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -432,7 +440,7 @@ mod tests {
         let by_text = db
             .search(&Query {
                 text: Some("cargo".into()),
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -441,7 +449,7 @@ mod tests {
         let by_cwd = db
             .search(&Query {
                 cwd: Some("/tmp".into()),
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -450,7 +458,7 @@ mod tests {
         let by_since = db
             .search(&Query {
                 since_ms: Some(20),
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -459,7 +467,7 @@ mod tests {
         let failures = db
             .search(&Query {
                 exit: ExitFilter::NonZero,
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -468,7 +476,7 @@ mod tests {
         let succeeded = db
             .search(&Query {
                 exit: ExitFilter::Exactly(0),
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -477,7 +485,7 @@ mod tests {
         let exactly_101 = db
             .search(&Query {
                 exit: ExitFilter::Exactly(101),
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -486,7 +494,7 @@ mod tests {
         let exactly_7 = db
             .search(&Query {
                 exit: ExitFilter::Exactly(7),
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -494,11 +502,17 @@ mod tests {
 
         let limited = db
             .search(&Query {
-                limit: 1,
+                limit: Some(1),
                 ..Query::default()
             })
             .unwrap();
         assert_eq!(commands(&limited), vec!["cargo build"]);
+
+        let unlimited = db.search(&Query::default()).unwrap();
+        assert_eq!(
+            commands(&unlimited),
+            vec!["cargo build", "cargo test", "git status"]
+        );
     }
 
     #[test]
@@ -510,7 +524,7 @@ mod tests {
         let found = db
             .search(&Query {
                 text: Some("50%".into()),
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -519,7 +533,7 @@ mod tests {
         let none = db
             .search(&Query {
                 text: Some("%%%".into()),
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -541,7 +555,7 @@ mod tests {
             db.insert(&entry(11, "/tmp", "pwd")).unwrap();
             let found = db
                 .search(&Query {
-                    limit: 10,
+                    limit: Some(10),
                     ..Query::default()
                 })
                 .unwrap();
@@ -561,7 +575,7 @@ mod tests {
 
         let all = db
             .search(&Query {
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -576,7 +590,7 @@ mod tests {
             let found = db
                 .search(&Query {
                     exit,
-                    limit: 10,
+                    limit: Some(10),
                     ..Query::default()
                 })
                 .unwrap();
@@ -605,7 +619,7 @@ mod tests {
         let found = db
             .search(&Query {
                 unique: true,
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -629,7 +643,7 @@ mod tests {
                 unique: true,
                 exit: ExitFilter::Exactly(0),
                 cwd: Some("/tmp".into()),
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -672,7 +686,7 @@ mod tests {
 
         let found = db
             .search(&Query {
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();
@@ -795,7 +809,7 @@ mod tests {
         assert!(result.is_err());
         let found = db
             .search(&Query {
-                limit: 10,
+                limit: Some(10),
                 ..Query::default()
             })
             .unwrap();

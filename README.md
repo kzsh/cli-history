@@ -7,9 +7,14 @@ the tab-delimited `~/.logs/bash-history-*.log` files written by `log_history` in
 ## Build and install
 
 ```sh
-cargo build --release
-install -Dm755 target/release/cli-history "$HOME/bin/cli-history"
+just install          # release build, then into $BIN_DIR (default ~/bin)
+just --list           # everything else
 ```
+
+The recipes run with this directory as the working directory, which matters: the
+SQLite build flags live in `.cargo/config.toml` and cargo only finds them by
+walking up from the current directory. A bare `cargo build` from the repo root
+would silently produce a differently configured binary.
 
 `prompt.sh` calls the binary only when it is on `PATH`, so an uninstalled or
 missing build degrades to no logging rather than a broken prompt.
@@ -148,7 +153,17 @@ cli-history import --dry-run ~/.logs/bash-history-2025-12-03.log
 ## Development
 
 ```sh
-cargo fmt
-cargo clippy --all --benches --tests --examples --all-features
-cargo test
+just check                 # fmt --check, clippy with -D warnings, tests
+just test-one <name>       # one test, with output
+just compile-options       # SQLite options the bundled amalgamation was built with
 ```
+
+`Cargo.toml` optimizes for runtime speed: `opt-level = 3`, fat LTO, one codegen
+unit, `panic = "abort"`, and `strip`. On 300k rows this is about 23% faster than a
+size-optimized build on the heaviest query, for roughly 900K more binary.
+
+`.cargo/config.toml` removes SQLite subsystems this tool never calls (FTS3/FTS5,
+R-tree, extension loading, the deprecated API, UTF-16, SOUNDEX) and strips
+test-only assertions. Nothing there caps row counts, table sizes, expression
+depth or query complexity, and `SQLITE_ENABLE_STAT4` stays on for the query
+planner.
