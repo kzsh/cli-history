@@ -1,60 +1,60 @@
 # cli-history
 
-Records shell commands into SQLite so they can be recalled later. Runs alongside
-the tab-delimited `~/.logs/bash-history-*.log` files written by `log_history` in
-`../prompt.sh`, which stay in place until this has been shaken out.
+Records shell commands into SQLite for later recall.
 
 ## Build and install
 
 ```sh
 just install          # release build, then into $BIN_DIR (default ~/bin)
-just --list           # everything else
+just --list           # all recipes
 ```
 
-The recipes run with this directory as the working directory, which matters: the
-SQLite build flags live in `.cargo/config.toml` and cargo only finds them by
-walking up from the current directory. A bare `cargo build` from the repo root
-would silently produce a differently configured binary.
+Recipes run with this directory as the working directory. The SQLite build flags
+live in `.cargo/config.toml`, and cargo finds them by walking up from the current
+directory, so a `cargo build` invoked from elsewhere produces a differently
+configured binary.
 
-`prompt.sh` calls the binary only when it is on `PATH`, so an uninstalled or
-missing build degrades to no logging rather than a broken prompt.
+## Database
 
-## Storage
+Path resolution order:
 
-Database path resolution order:
-
-1. `$CLI_HISTORY_DB`
+1. `--db PATH` or `$CLI_HISTORY_DB`
 2. `${XDG_DATA_HOME:-$HOME/.local/share}/cli-history/history.db`
 
-`cli-history path` prints the resolved location. The database runs in WAL mode
-with a five second busy timeout, so concurrent shells do not block each other.
+`cli-history path` prints the resolved location.
 
-Schema (`user_version = 3`):
+Connections use WAL journaling, `synchronous = NORMAL`, and a five second busy
+timeout.
 
-| column        | null | notes                                          |
-| ------------- | ---- | ---------------------------------------------- |
-| `id`          | no   | insertion order, used for ordering and recency |
-| `ts_ms`       | no   | Unix epoch milliseconds, UTC                   |
-| `session`     | yes  | shell session id, from `$CLI_HISTORY_SESSION`  |
-| `host`        | yes  | from `$HOSTNAME`                               |
-| `cwd`         | no   | working directory the command ran in           |
-| `exit_code`   | yes  | exit status, null when the caller did not report one |
-| `duration_ms` | yes  | wall clock runtime, null when unmeasured       |
-| `command`     | no   | the command line as bash recorded it           |
+Schema (`user_version = 3`), table `commands`:
 
-Migrations run on open. A v1 database gains `duration_ms` in place; v2 to v3
-rebuilds the table to drop `NOT NULL` from `exit_code`, recreating the indexes,
-all in one transaction. Rows written before an upgrade keep nulls in the new
-columns.
+| column        | type    | null | notes                                      |
+| ------------- | ------- | ---- | ------------------------------------------ |
+| `id`          | INTEGER | no   | primary key, insertion order               |
+| `ts_ms`       | INTEGER | no   | Unix epoch milliseconds, UTC               |
+| `session`     | TEXT    | yes  | from `--session` or `$CLI_HISTORY_SESSION` |
+| `host`        | TEXT    | yes  | from `--host` or `$HOSTNAME`               |
+| `cwd`         | TEXT    | no   | directory the command ran in               |
+| `exit_code`   | INTEGER | yes  | null when the caller reported none         |
+| `duration_ms` | INTEGER | yes  | wall clock runtime, null when unmeasured   |
+| `command`     | TEXT    | no   | the command line as bash recorded it       |
 
-A null `exit_code` prints as `-` in human output, as an empty field in `tsv`, and
-is matched by neither `--exit-code N` nor `--failed`, since SQL comparisons
-against null are never true. `cli-history sql "SELECT ... WHERE exit_code IS
-NULL"` reaches those rows.
+Indexes: `commands(ts_ms)`, `commands(cwd)`, `commands(session, id)`.
 
-## Usage
+Migrations run when the database is opened for writing. v1 gains `duration_ms`
+via `ALTER TABLE`; v2 to v3 rebuilds the table to drop `NOT NULL` from
+`exit_code` and recreates the indexes, in one transaction. Rows written before an
+upgrade hold nulls in the added columns.
 
-Record a command; the command text comes from arguments or stdin:
+A null `exit_code` prints as `-` in `human` output and as an empty field in
+`tsv`. It is matched by neither `--exit-code N` nor `--failed`, because SQL
+comparisons against null are never true; `cli-history sql "SELECT ... WHERE
+exit_code IS NULL"` reaches those rows.
+
+## log
+
+Records one command. The command text comes from trailing arguments, or from
+stdin when none are given.
 
 ```sh
 printf '%s' "$cmd" | cli-history log --exit-code "$?" --cwd "$PWD" --duration-ms 251
@@ -62,108 +62,112 @@ cli-history log --exit-code 0 -- git status
 cli-history log -- something-whose-status-is-unknown
 ```
 
-Everything except the command text is optional. `--cwd` defaults to the current
-directory, `--session` and `--host` fall back to `$CLI_HISTORY_SESSION` and
-`$HOSTNAME` and then to null, and an omitted `--exit-code` is stored as null
-rather than being assumed to be a success.
+| flag            | default                                     |
+| --------------- | ------------------------------------------- |
+| `--exit-code`   | null                                        |
+| `--cwd`         | current directory                           |
+| `--session`     | `$CLI_HISTORY_SESSION`, else null           |
+| `--host`        | `$HOSTNAME`, else null                      |
+| `--duration-ms` | null                                        |
 
-`--duration-ms` is optional. `prompt.sh` measures it with `PS0`, which bash
-expands after reading a command line and before running it; the stamp is taken
-with `$EPOCHREALTIME` (bash 5+) and no subshell, so the cost per command is a
-parameter expansion. Lines that ran no command get no duration.
+Blank or whitespace-only `--session` and `--host` values are stored as null. An
+empty command text is a no-op.
 
-A command is dropped when it repeats the previous command of the same session in
-the same directory, matching the behavior of the shell function it replaces.
+A command is dropped when it repeats the previous command (by `id`) of the same
+session in the same directory.
 
-Recall:
+`--duration-ms` can be measured in bash without forking: stamp
+`$EPOCHREALTIME` (bash 5+) in `PS0`, which is expanded after a command line is
+read and before it runs, then subtract in `PROMPT_COMMAND`. Lines that ran no
+command get no duration.
+
+## search
+
+Prints recorded commands, ordered by `ts_ms` descending.
 
 ```sh
 cli-history search                       # 50 most recent
 cli-history search cargo --since 7d      # substring match, last week
-cli-history search --cwd . --limit 200   # this directory only
+cli-history search --cwd . --limit 200   # one directory
 cli-history search --failed --since 12h  # non-zero exits
 cli-history search --exit-code 130       # interrupted commands
 cli-history search --succeeded --unique  # deduplicated, exit 0 only
 cli-history search --format tsv          # legacy tab-delimited fields
 ```
 
-`--format` selects the output shape:
+Filters: positional substring `query`, `--cwd` (`.` resolves to the current
+directory, all values canonicalized), `--session`, `--since`, and one of
+`--exit-code N`, `--succeeded` (`--exit-code 0`) or `--failed` (non-zero). The
+three exit filters conflict with each other. `--limit` defaults to 50; `--all`
+removes the limit and conflicts with `--limit`.
 
-| value     | output                                            |
-| --------- | ------------------------------------------------- |
-| `human`   | `timestamp  exit  duration  cwd  command`, default |
-| `tsv`     | `timestamp \t cwd \t exit_code \t command`, the legacy log format |
-| `command` | the command line only                             |
+`--format`:
+
+| value     | output                                                            |
+| --------- | ----------------------------------------------------------------- |
+| `human`   | `timestamp  exit  duration  cwd  command`, default                |
+| `tsv`     | `timestamp \t cwd \t exit_code \t command`, the legacy log format  |
+| `command` | the command line only                                             |
 
 `--unique` collapses repeated command lines to their most recent occurrence,
-applied after the other filters. `--null` (`-0`) separates records with NUL so
-commands containing newlines survive a pipe into `fzf --read0`.
+after the other filters. `--null` (`-0`) separates records with NUL instead of
+newline, for `fzf --read0`.
 
-Exit status filtering has three mutually exclusive forms: `--exit-code N` for an
-exact status, `--succeeded` as shorthand for `--exit-code 0`, and `--failed` for
-anything non-zero, which no single `N` expresses. A command killed by a signal
-records the shell's status for it, so Ctrl-C shows up as `--exit-code 130` and is
-also matched by `--failed`.
+A command killed by a signal records the shell's status, so Ctrl-C appears as
+`--exit-code 130` and is also matched by `--failed`.
 
-The `Ctrl-E`, `Ctrl-F` and `Ctrl-G` fzf pickers in `../functions.sh` are built on
-this:
+An fzf picker over the current directory's successful commands:
 
 ```sh
 cli-history search --format command --unique --null --succeeded --cwd . \
   | fzf --read0 +m
 ```
 
-`--since` accepts `45s`, `30m`, `12h`, `7d`, `2w`, `2025-12-01` or
-`2025-12-01T09:30:00`. Absolute values are interpreted in the local time zone.
+`--since` accepts relative offsets `45s`, `30m`, `12h`, `7d`, `2w`, or absolute
+`2025-12-01` and `2025-12-01T09:30:00`. Absolute values are read in the local
+time zone.
 
-## Ad hoc queries
+Durations print as `251ms`, `1.25s`, `3m04s`, `2h07m`.
 
-`sql` runs a statement and prints tab-separated rows, streaming so a `| head` on a
-big result stops early:
+## sql
+
+Runs one statement and prints tab-separated rows, streaming, so `| head` stops
+early. The statement can come from an argument or stdin.
 
 ```sh
 cli-history sql --header "SELECT command, count(*) AS n, avg(duration_ms) AS avg_ms
                           FROM commands GROUP BY command ORDER BY n DESC LIMIT 20"
 echo 'SELECT count(*) FROM commands' | cli-history sql
-```
-
-The statement can also come from stdin. The database is opened read-only, so a
-typo that writes fails instead of damaging the history. `--write` opens it
-normally, going through migrations first:
-
-```sh
 cli-history sql --write "DELETE FROM commands WHERE command LIKE 'kubectl%'"
 ```
 
-NULL renders as an empty field and blobs as `x'..'`. Exit status is non-zero on a
-SQL error, with the SQLite message in the cause chain.
+The database is opened read-only unless `--write` is given, in which case it is
+opened through the normal path and migrations run first. `--header` prints column
+names as the first row. NULL renders as an empty field, blobs as `x'..'`. A SQL
+error exits non-zero with the SQLite message in the cause chain.
 
-## Importing the legacy logs
+## Shell integration
 
-Safe to re-run; existing rows are skipped:
+Working examples:
 
-```sh
-cli-history import ~/.logs/bash-history-*.log
-cli-history import --dry-run ~/.logs/bash-history-2025-12-03.log
-```
-
-`cli-history path` prints the database location if you would rather point
-`sqlite3` at it directly.
+- [prompt.sh](https://github.com/kzsh/dotfiles/blob/main/common/config/bash/prompt.sh)
+  calls `log` from `PROMPT_COMMAND` and measures `--duration-ms` in `PS0`.
+- [functions.sh](https://github.com/kzsh/dotfiles/blob/main/common/config/bash/functions.sh)
+  wires `search` into the `Ctrl-E`, `Ctrl-F` and `Ctrl-G` fzf pickers.
 
 ## Development
 
 ```sh
-just check                 # fmt --check, clippy with -D warnings, tests
+just check                 # fmt --check, clippy -D warnings, tests
 just test-one <name>       # one test, with output
 just compile-options       # SQLite options the bundled amalgamation was built with
+just db-path
 ```
 
-`Cargo.toml` optimizes for runtime speed: `opt-level = 3`, fat LTO, one codegen
-unit, `panic = "abort"`, and `strip`. On 300k rows this is about 23% faster than a
-size-optimized build on the heaviest query, for roughly 900K more binary.
+Release profile: `opt-level = 3`, fat LTO, one codegen unit, `panic = "abort"`,
+`strip`.
 
-`.cargo/config.toml` removes SQLite subsystems this tool never calls (FTS3/FTS5,
-R-tree, extension loading, the deprecated API, UTF-16, SOUNDEX) and strips
-test-only assertions. Nothing there caps row counts, table sizes, expression
-depth or query complexity, and `SQLITE_ENABLE_STAT4` stays on for the query
-planner.
+`.cargo/config.toml` removes SQLite subsystems this tool does not call (FTS3,
+FTS5, R-tree, extension loading, the deprecated API, UTF-16, SOUNDEX) and sets
+`SQLITE_UNTESTABLE`. Nothing there caps row counts, table sizes, expression depth
+or query complexity, and `SQLITE_ENABLE_STAT4` remains enabled.
