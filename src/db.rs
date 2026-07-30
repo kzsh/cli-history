@@ -605,6 +605,36 @@ mod tests {
     }
 
     #[test]
+    fn orders_by_when_the_command_ran_not_when_it_was_written() {
+        let db = Db::open_in_memory().unwrap();
+        // Written first but ran most recently, as happens when older history is
+        // imported after the tool has already been logging.
+        db.insert(&entry(5_000, "/tmp", "today")).unwrap();
+        db.insert(&entry(1_000, "/tmp", "last year")).unwrap();
+        db.insert(&entry(3_000, "/tmp", "last month")).unwrap();
+
+        let found = db.search(&Query::default()).unwrap();
+        assert_eq!(commands(&found), vec!["today", "last month", "last year"]);
+
+        let unique = db
+            .search(&Query {
+                unique: true,
+                ..Query::default()
+            })
+            .unwrap();
+        assert_eq!(commands(&unique), vec!["today", "last month", "last year"]);
+
+        // A limit takes the newest by time, not the last few rows written.
+        let newest = db
+            .search(&Query {
+                limit: Some(1),
+                ..Query::default()
+            })
+            .unwrap();
+        assert_eq!(commands(&newest), vec!["today"]);
+    }
+
+    #[test]
     fn unique_keeps_the_most_recent_occurrence() {
         let db = Db::open_in_memory().unwrap();
         for e in [
@@ -627,6 +657,19 @@ mod tests {
         // The surviving `make` row is the newer one, from /var.
         assert_eq!(found[1].cwd, "/var");
         assert_eq!(found[1].ts_ms, 30);
+
+        // Recency is by timestamp, so a later row with an older timestamp does not
+        // become the survivor.
+        db.insert(&entry(15, "/backfilled", "make")).unwrap();
+        let after_backfill = db
+            .search(&Query {
+                unique: true,
+                ..Query::default()
+            })
+            .unwrap();
+        assert_eq!(commands(&after_backfill), vec!["ls", "make", "git status"]);
+        assert_eq!(after_backfill[1].cwd, "/var");
+        assert_eq!(after_backfill[1].ts_ms, 30);
     }
 
     #[test]
