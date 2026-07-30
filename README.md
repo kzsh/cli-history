@@ -24,21 +24,28 @@ Database path resolution order:
 `cli-history path` prints the resolved location. The database runs in WAL mode
 with a five second busy timeout, so concurrent shells do not block each other.
 
-Schema (`user_version = 2`):
+Schema (`user_version = 3`):
 
-| column        | notes                                            |
-| ------------- | ------------------------------------------------ |
-| `id`          | insertion order, used for ordering and recency   |
-| `ts_ms`       | Unix epoch milliseconds, UTC                     |
-| `session`     | shell session id, from `$CLI_HISTORY_SESSION`    |
-| `host`        | from `$HOSTNAME`                                 |
-| `cwd`         | working directory the command ran in             |
-| `exit_code`   | exit status                                      |
-| `duration_ms` | wall clock runtime, null when unmeasured         |
-| `command`     | the command line as bash recorded it             |
+| column        | null | notes                                          |
+| ------------- | ---- | ---------------------------------------------- |
+| `id`          | no   | insertion order, used for ordering and recency |
+| `ts_ms`       | no   | Unix epoch milliseconds, UTC                   |
+| `session`     | yes  | shell session id, from `$CLI_HISTORY_SESSION`  |
+| `host`        | yes  | from `$HOSTNAME`                               |
+| `cwd`         | no   | working directory the command ran in           |
+| `exit_code`   | yes  | exit status, null when the caller did not report one |
+| `duration_ms` | yes  | wall clock runtime, null when unmeasured       |
+| `command`     | no   | the command line as bash recorded it           |
 
-Migrations run on open, so an existing v1 database gains `duration_ms` in place;
-rows written before the upgrade keep a null duration.
+Migrations run on open. A v1 database gains `duration_ms` in place; v2 to v3
+rebuilds the table to drop `NOT NULL` from `exit_code`, recreating the indexes,
+all in one transaction. Rows written before an upgrade keep nulls in the new
+columns.
+
+A null `exit_code` prints as `-` in human output, as an empty field in `tsv`, and
+is matched by neither `--exit-code N` nor `--failed`, since SQL comparisons
+against null are never true. `cli-history sql "SELECT ... WHERE exit_code IS
+NULL"` reaches those rows.
 
 ## Usage
 
@@ -47,7 +54,13 @@ Record a command; the command text comes from arguments or stdin:
 ```sh
 printf '%s' "$cmd" | cli-history log --exit-code "$?" --cwd "$PWD" --duration-ms 251
 cli-history log --exit-code 0 -- git status
+cli-history log -- something-whose-status-is-unknown
 ```
+
+Everything except the command text is optional. `--cwd` defaults to the current
+directory, `--session` and `--host` fall back to `$CLI_HISTORY_SESSION` and
+`$HOSTNAME` and then to null, and an omitted `--exit-code` is stored as null
+rather than being assumed to be a success.
 
 `--duration-ms` is optional. `prompt.sh` measures it with `PS0`, which bash
 expands after reading a command line and before running it; the stamp is taken

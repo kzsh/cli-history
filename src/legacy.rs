@@ -25,10 +25,12 @@ pub fn parse_line(line: &str) -> Result<Entry> {
         duration_ms: None,
         host: None,
         cwd: cwd.to_string(),
-        exit_code: exit_code
-            .trim()
-            .parse()
-            .map_err(|_| anyhow!("invalid exit code {exit_code:?} in {line:?}"))?,
+        exit_code: Some(
+            exit_code
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("invalid exit code {exit_code:?} in {line:?}"))?,
+        ),
         command: command.to_string(),
     })
 }
@@ -46,7 +48,7 @@ mod tests {
             "2025-12-03.10:11:12"
         );
         assert_eq!(entry.cwd, "/home/kzsh");
-        assert_eq!(entry.exit_code, 0);
+        assert_eq!(entry.exit_code, Some(0));
         assert_eq!(entry.command, "git status");
         assert_eq!(entry.session, None);
     }
@@ -55,7 +57,7 @@ mod tests {
     fn keeps_tabs_inside_the_command() {
         let entry = parse_line("2025-12-03.10:11:12\t/tmp\t1\tawk '{ print $1\t$2 }'").unwrap();
         assert_eq!(entry.command, "awk '{ print $1\t$2 }'");
-        assert_eq!(entry.exit_code, 1);
+        assert_eq!(entry.exit_code, Some(1));
     }
 
     #[test]

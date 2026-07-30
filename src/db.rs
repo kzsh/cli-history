@@ -3,7 +3,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, ToSql};
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -11,7 +11,8 @@ pub struct Entry {
     pub session: Option<String>,
     pub host: Option<String>,
     pub cwd: String,
-    pub exit_code: i64,
+    /// Exit status, when the shell reported one.
+    pub exit_code: Option<i64>,
     /// Wall clock runtime, when the shell was able to measure it.
     pub duration_ms: Option<i64>,
     pub command: String,
@@ -118,6 +119,33 @@ impl Db {
             self.conn
                 .execute_batch("ALTER TABLE commands ADD COLUMN duration_ms INTEGER")?;
         }
+        if version < 3 {
+            // Dropping NOT NULL from exit_code needs a table rebuild. Indexes go
+            // with the dropped table, so they are recreated afterwards.
+            self.conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE commands_v3 (
+                     id          INTEGER PRIMARY KEY,
+                     ts_ms       INTEGER NOT NULL,
+                     session     TEXT,
+                     host        TEXT,
+                     cwd         TEXT NOT NULL,
+                     exit_code   INTEGER,
+                     duration_ms INTEGER,
+                     command     TEXT NOT NULL
+                 );
+                 INSERT INTO commands_v3
+                     (id, ts_ms, session, host, cwd, exit_code, duration_ms, command)
+                 SELECT id, ts_ms, session, host, cwd, exit_code, duration_ms, command
+                 FROM commands;
+                 DROP TABLE commands;
+                 ALTER TABLE commands_v3 RENAME TO commands;
+                 CREATE INDEX IF NOT EXISTS commands_ts_ms ON commands(ts_ms);
+                 CREATE INDEX IF NOT EXISTS commands_cwd ON commands(cwd);
+                 CREATE INDEX IF NOT EXISTS commands_session ON commands(session, id);
+                 COMMIT;",
+            )?;
+        }
         self.conn
             .pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())
@@ -147,7 +175,7 @@ impl Db {
     pub fn insert_unique(&self, entry: &Entry) -> Result<bool> {
         let exists: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM commands
-                 WHERE ts_ms = ?1 AND cwd = ?2 AND exit_code = ?3 AND command = ?4)",
+                 WHERE ts_ms = ?1 AND cwd = ?2 AND exit_code IS ?3 AND command = ?4)",
             params![entry.ts_ms, entry.cwd, entry.exit_code, entry.command],
             |row| row.get(0),
         )?;
@@ -229,6 +257,8 @@ impl Db {
                 sql.push_str(&(binds.len() + 1).to_string());
                 binds.push(Box::new(code));
             }
+            // Both forms exclude rows with an unrecorded status, since SQL
+            // comparisons against NULL are never true.
             ExitFilter::NonZero => sql.push_str(" AND exit_code != 0"),
         }
         if query.unique {
@@ -320,7 +350,7 @@ mod tests {
             session: Some("s1".into()),
             host: Some("box".into()),
             cwd: cwd.into(),
-            exit_code: 0,
+            exit_code: Some(0),
             duration_ms: Some(12),
             command: command.into(),
         }
@@ -390,7 +420,7 @@ mod tests {
     fn filters_and_orders_results() {
         let db = Db::open_in_memory().unwrap();
         let mut failed = entry(30, "/var", "cargo build");
-        failed.exit_code = 101;
+        failed.exit_code = Some(101);
         for e in [
             entry(10, "/tmp", "git status"),
             entry(20, "/tmp", "cargo test"),
@@ -522,6 +552,45 @@ mod tests {
     }
 
     #[test]
+    fn unrecorded_exit_status_is_stored_and_filtered_out() {
+        let db = Db::open_in_memory().unwrap();
+        let mut unknown = entry(10, "/tmp", "attached to a pty");
+        unknown.exit_code = None;
+        assert!(db.insert(&unknown).unwrap());
+        db.insert(&entry(20, "/tmp", "ls")).unwrap();
+
+        let all = db
+            .search(&Query {
+                limit: 10,
+                ..Query::default()
+            })
+            .unwrap();
+        assert_eq!(commands(&all), vec!["ls", "attached to a pty"]);
+        assert_eq!(all[1].exit_code, None);
+
+        for exit in [
+            ExitFilter::Exactly(0),
+            ExitFilter::Exactly(1),
+            ExitFilter::NonZero,
+        ] {
+            let found = db
+                .search(&Query {
+                    exit,
+                    limit: 10,
+                    ..Query::default()
+                })
+                .unwrap();
+            assert!(
+                !commands(&found).contains(&"attached to a pty"),
+                "{exit:?} should not match an unrecorded status"
+            );
+        }
+
+        // Import stays idempotent for rows without a status.
+        assert!(!db.insert_unique(&unknown).unwrap());
+    }
+
+    #[test]
     fn unique_keeps_the_most_recent_occurrence() {
         let db = Db::open_in_memory().unwrap();
         for e in [
@@ -550,7 +619,7 @@ mod tests {
     fn unique_respects_the_other_filters() {
         let db = Db::open_in_memory().unwrap();
         let mut failed = entry(30, "/tmp", "make");
-        failed.exit_code = 2;
+        failed.exit_code = Some(2);
         for e in [entry(10, "/tmp", "make"), entry(20, "/var", "ls"), failed] {
             db.insert(&e).unwrap();
         }
@@ -565,7 +634,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(commands(&found), vec!["make"]);
-        assert_eq!(found[0].exit_code, 0);
+        assert_eq!(found[0].exit_code, Some(0));
         assert_eq!(found[0].ts_ms, 10);
     }
 
@@ -597,16 +666,35 @@ mod tests {
 
         let db = Db::open(&path).unwrap();
         db.insert(&entry(20, "/tmp", "pwd")).unwrap();
+        let mut unknown = entry(30, "/tmp", "mystery");
+        unknown.exit_code = None;
+        db.insert(&unknown).unwrap();
+
         let found = db
             .search(&Query {
                 limit: 10,
                 ..Query::default()
             })
             .unwrap();
-        assert_eq!(commands(&found), vec!["pwd", "ls"]);
-        assert_eq!(found[0].duration_ms, Some(12));
+        assert_eq!(commands(&found), vec!["mystery", "pwd", "ls"]);
+        assert_eq!(found[1].duration_ms, Some(12));
         // Rows written before the migration have no duration.
-        assert_eq!(found[1].duration_ms, None);
+        assert_eq!(found[2].duration_ms, None);
+        // The v1 row keeps its status while the rebuilt table accepts NULL.
+        assert_eq!(found[2].exit_code, Some(0));
+        assert_eq!(found[0].exit_code, None);
+
+        // Indexes survived the table rebuild.
+        let index_count: i64 = db
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE type = 'index' AND tbl_name = 'commands' AND name LIKE 'commands_%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_count, 3);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

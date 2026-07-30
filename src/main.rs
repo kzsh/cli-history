@@ -50,9 +50,9 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct LogArgs {
-    /// Exit status of the command.
-    #[arg(long, allow_hyphen_values = true, default_value_t = 0)]
-    exit_code: i64,
+    /// Exit status of the command. Recorded as unknown when omitted.
+    #[arg(long, allow_hyphen_values = true)]
+    exit_code: Option<i64>,
     /// Directory the command ran in. Defaults to the current directory.
     #[arg(long, value_name = "DIR")]
     cwd: Option<PathBuf>,
@@ -211,17 +211,26 @@ fn search(path: &std::path::Path, args: SearchArgs) -> Result<()> {
             Format::Tsv => write!(
                 out,
                 "{ts}\t{}\t{}\t{}{separator}",
-                entry.cwd, entry.exit_code, entry.command
+                entry.cwd,
+                entry
+                    .exit_code
+                    .map(|code| code.to_string())
+                    .unwrap_or_default(),
+                entry.command
             ),
             Format::Human => {
+                let exit = entry
+                    .exit_code
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "-".to_string());
                 let duration = entry
                     .duration_ms
                     .map(time::format_duration)
                     .unwrap_or_else(|| "-".to_string());
                 write!(
                     out,
-                    "{ts}  {:>3}  {duration:>7}  {}  {}{separator}",
-                    entry.exit_code, entry.cwd, entry.command
+                    "{ts}  {exit:>3}  {duration:>7}  {}  {}{separator}",
+                    entry.cwd, entry.command
                 )
             }
         };
@@ -405,7 +414,7 @@ mod tests {
         let cli = Cli::parse_from(["cli-history", "log", "--exit-code", "-1", "--", "ls", "-la"]);
         match cli.command {
             Command::Log(args) => {
-                assert_eq!(args.exit_code, -1);
+                assert_eq!(args.exit_code, Some(-1));
                 assert_eq!(args.duration_ms, None);
                 assert_eq!(args.command, vec!["ls", "-la"]);
             }
@@ -434,6 +443,15 @@ mod tests {
         let cli = Cli::parse_from(["cli-history", "search", "--exit-code", "-1"]);
         match cli.command {
             Command::Search(args) => assert_eq!(args.exit_code, Some(-1)),
+            other => panic!("unexpected subcommand: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn log_without_an_exit_code_records_none() {
+        let cli = Cli::parse_from(["cli-history", "log", "--", "ls"]);
+        match cli.command {
+            Command::Log(args) => assert_eq!(args.exit_code, None),
             other => panic!("unexpected subcommand: {other:?}"),
         }
     }
