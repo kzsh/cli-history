@@ -3,7 +3,7 @@
 # Static musl builds only: the binary is dropped onto machines whose glibc
 # version is not known ahead of time.
 
-BIN=cli-history
+BIN=recall
 
 TARGETS=(
     x86_64-unknown-linux-musl

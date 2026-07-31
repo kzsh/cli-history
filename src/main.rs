@@ -8,12 +8,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::{BufRead, ErrorKind, IsTerminal, Read, Write};
 use std::path::PathBuf;
 
-/// Records shell commands into SQLite for later recall.
+/// Records shell commands into SQLite and searches them.
 #[derive(Debug, Parser)]
-#[command(name = "cli-history", version, about, max_term_width = 100)]
+#[command(name = "recall", version, about, max_term_width = 100)]
 struct Cli {
     /// SQLite database to use.
-    #[arg(long, global = true, value_name = "PATH", env = "CLI_HISTORY_DB")]
+    #[arg(long, global = true, value_name = "PATH", env = "RECALL_DB")]
     db: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
@@ -57,7 +57,7 @@ struct LogArgs {
     #[arg(long, value_name = "DIR")]
     cwd: Option<PathBuf>,
     /// Shell session identifier; duplicate suppression is scoped to it.
-    #[arg(long, env = "CLI_HISTORY_SESSION")]
+    #[arg(long, env = "RECALL_SESSION")]
     session: Option<String>,
     /// Host the command ran on.
     #[arg(long, env = "HOSTNAME")]
@@ -239,7 +239,7 @@ fn search(path: &std::path::Path, args: SearchArgs) -> Result<()> {
             }
         };
         if let Err(error) = written {
-            // `cli-history search | head` closes the pipe early; that is not a failure.
+            // `recall search | head` closes the pipe early; that is not a failure.
             if error.kind() == ErrorKind::BrokenPipe {
                 return Ok(());
             }
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn negative_exit_codes_are_arguments_not_flags() {
-        let cli = Cli::parse_from(["cli-history", "log", "--exit-code", "-1", "--", "ls", "-la"]);
+        let cli = Cli::parse_from(["recall", "log", "--exit-code", "-1", "--", "ls", "-la"]);
         match cli.command {
             Command::Log(args) => {
                 assert_eq!(args.exit_code, Some(-1));
@@ -433,7 +433,7 @@ mod tests {
             vec!["--failed", "--exit-code", "0"],
             vec!["--succeeded", "--exit-code", "0"],
         ] {
-            let mut argv = vec!["cli-history", "search"];
+            let mut argv = vec!["recall", "search"];
             argv.extend(conflicting.iter().copied());
             assert!(
                 Cli::try_parse_from(&argv).is_err(),
@@ -444,7 +444,7 @@ mod tests {
 
     #[test]
     fn negative_search_exit_codes_are_arguments_not_flags() {
-        let cli = Cli::parse_from(["cli-history", "search", "--exit-code", "-1"]);
+        let cli = Cli::parse_from(["recall", "search", "--exit-code", "-1"]);
         match cli.command {
             Command::Search(args) => assert_eq!(args.exit_code, Some(-1)),
             other => panic!("unexpected subcommand: {other:?}"),
@@ -453,8 +453,8 @@ mod tests {
 
     #[test]
     fn all_and_limit_are_mutually_exclusive() {
-        assert!(Cli::try_parse_from(["cli-history", "search", "--all", "--limit", "10"]).is_err());
-        let cli = Cli::parse_from(["cli-history", "search", "--all"]);
+        assert!(Cli::try_parse_from(["recall", "search", "--all", "--limit", "10"]).is_err());
+        let cli = Cli::parse_from(["recall", "search", "--all"]);
         match cli.command {
             Command::Search(args) => assert!(args.all),
             other => panic!("unexpected subcommand: {other:?}"),
@@ -463,7 +463,7 @@ mod tests {
 
     #[test]
     fn log_without_an_exit_code_records_none() {
-        let cli = Cli::parse_from(["cli-history", "log", "--", "ls"]);
+        let cli = Cli::parse_from(["recall", "log", "--", "ls"]);
         match cli.command {
             Command::Log(args) => assert_eq!(args.exit_code, None),
             other => panic!("unexpected subcommand: {other:?}"),

@@ -39,7 +39,7 @@ pub struct Query {
     pub limit: Option<i64>,
 }
 
-/// `${XDG_DATA_HOME:-$HOME/.local/share}/cli-history/history.db`.
+/// `${XDG_DATA_HOME:-$HOME/.local/share}/recall/history.db`.
 pub fn default_path() -> Result<PathBuf> {
     let data_home = match std::env::var_os("XDG_DATA_HOME") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
@@ -49,7 +49,7 @@ pub fn default_path() -> Result<PathBuf> {
             PathBuf::from(home).join(".local/share")
         }
     };
-    Ok(data_home.join("cli-history/history.db"))
+    Ok(data_home.join("recall/history.db"))
 }
 
 pub struct Db {
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn migration_is_reentrant_on_disk() {
-        let dir = std::env::temp_dir().join(format!("cli-history-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("recall-test-{}", std::process::id()));
         let path = dir.join("nested/history.db");
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -697,7 +697,7 @@ mod tests {
 
     #[test]
     fn upgrades_a_version_1_database() {
-        let dir = std::env::temp_dir().join(format!("cli-history-v1-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("recall-v1-{}", std::process::id()));
         let path = dir.join("history.db");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -818,7 +818,7 @@ mod tests {
 
     #[test]
     fn read_only_connections_reject_writes() {
-        let dir = std::env::temp_dir().join(format!("cli-history-ro-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("recall-ro-{}", std::process::id()));
         let path = dir.join("history.db");
         let _ = std::fs::remove_dir_all(&dir);
 

@@ -20,6 +20,6 @@ SQLite.
 version in `Cargo.toml` alone.
 
 `just release` reads that version and publishes `v<version>` once, as
-`cli-history-<version>-<target>`. An already published version is left alone;
+`recall-<version>-<target>`. An already published version is left alone;
 `just release --force` replaces it.
 

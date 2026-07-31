@@ -1,8 +1,8 @@
 [package]
-name = "cli-history"
+name = "recall"
 version = "0.1.0"
 edition = "2021"
-description = "Records shell commands into SQLite for later recall"
+description = "Records shell commands into SQLite and searches them"
 
 [dependencies]
 anyhow = "1.0.104"

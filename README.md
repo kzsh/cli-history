@@ -1,6 +1,6 @@
-# cli-history
+# recall
 
-Records shell commands into SQLite for later recall.
+Records shell commands into SQLite and searches them.
 
 ## Build and install
 
@@ -19,15 +19,28 @@ configured binary.
 Path resolution order:
 
 1. `--db PATH`
-2. `$CLI_HISTORY_DB`
-3. `$XDG_DATA_HOME/cli-history/history.db`
-4. `$HOME/.local/share/cli-history/history.db`
+2. `$RECALL_DB`
+3. `$XDG_DATA_HOME/recall/history.db`
+4. `$HOME/.local/share/recall/history.db`
 
 `--db` is a global flag, valid before or within any subcommand. An unset or empty
 `XDG_DATA_HOME` falls through to `HOME`; with neither set, the command fails.
 Missing parent directories are created when the database is opened for writing.
 
-`cli-history path` prints the resolved location.
+`recall path` prints the resolved location.
+
+This tool was previously called `cli-history`, and read `$CLI_HISTORY_DB`,
+`$CLI_HISTORY_SESSION` and `.local/share/cli-history/`. Nothing falls back to
+those names; an existing database moves once, WAL sidecars included:
+
+```sh
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+mkdir -p "$data/recall"
+for f in "$data"/cli-history/history.db*; do
+    [ -e "$f" ] && mv "$f" "$data/recall/${f##*/}"
+done
+rmdir "$data/cli-history"
+```
 
 Connections use WAL journaling, `synchronous = NORMAL`, and a five second busy
 timeout.
@@ -38,7 +51,7 @@ Schema (`user_version = 3`), table `commands`:
 | ------------- | ------- | ---- | ------------------------------------------ |
 | `id`          | INTEGER | no   | primary key, insertion order               |
 | `ts_ms`       | INTEGER | no   | Unix epoch milliseconds, UTC               |
-| `session`     | TEXT    | yes  | from `--session` or `$CLI_HISTORY_SESSION` |
+| `session`     | TEXT    | yes  | from `--session` or `$RECALL_SESSION` |
 | `host`        | TEXT    | yes  | from `--host` or `$HOSTNAME`               |
 | `cwd`         | TEXT    | no   | directory the command ran in               |
 | `exit_code`   | INTEGER | yes  | null when the caller reported none         |
@@ -54,7 +67,7 @@ upgrade hold nulls in the added columns.
 
 A null `exit_code` prints as `-` in `human` output and as an empty field in
 `tsv`. It is matched by neither `--exit-code N` nor `--failed`, because SQL
-comparisons against null are never true; `cli-history sql "SELECT ... WHERE
+comparisons against null are never true; `recall sql "SELECT ... WHERE
 exit_code IS NULL"` reaches those rows.
 
 ## log
@@ -63,16 +76,16 @@ Records one command. The command text comes from trailing arguments, or from
 stdin when none are given.
 
 ```sh
-printf '%s' "$cmd" | cli-history log --exit-code "$?" --cwd "$PWD" --duration-ms 251
-cli-history log --exit-code 0 -- git status
-cli-history log -- something-whose-status-is-unknown
+printf '%s' "$cmd" | recall log --exit-code "$?" --cwd "$PWD" --duration-ms 251
+recall log --exit-code 0 -- git status
+recall log -- something-whose-status-is-unknown
 ```
 
 | flag            | default                                     |
 | --------------- | ------------------------------------------- |
 | `--exit-code`   | null                                        |
 | `--cwd`         | current directory                           |
-| `--session`     | `$CLI_HISTORY_SESSION`, else null           |
+| `--session`     | `$RECALL_SESSION`, else null           |
 | `--host`        | `$HOSTNAME`, else null                      |
 | `--duration-ms` | null                                        |
 
@@ -92,13 +105,13 @@ command get no duration.
 Prints recorded commands, ordered by `ts_ms` descending.
 
 ```sh
-cli-history search                       # 50 most recent
-cli-history search cargo --since 7d      # substring match, last week
-cli-history search --cwd . --limit 200   # one directory
-cli-history search --failed --since 12h  # non-zero exits
-cli-history search --exit-code 130       # interrupted commands
-cli-history search --succeeded --unique  # deduplicated, exit 0 only
-cli-history search --format tsv          # tab-delimited fields
+recall search                       # 50 most recent
+recall search cargo --since 7d      # substring match, last week
+recall search --cwd . --limit 200   # one directory
+recall search --failed --since 12h  # non-zero exits
+recall search --exit-code 130       # interrupted commands
+recall search --succeeded --unique  # deduplicated, exit 0 only
+recall search --format tsv          # tab-delimited fields
 ```
 
 Filters: positional substring `query`, `--cwd` (`.` resolves to the current
@@ -125,7 +138,7 @@ A command killed by a signal records the shell's status, so Ctrl-C appears as
 An fzf picker over the current directory's successful commands:
 
 ```sh
-cli-history search --format command --unique --null --succeeded --cwd . \
+recall search --format command --unique --null --succeeded --cwd . \
   | fzf --read0 +m
 ```
 
@@ -141,10 +154,10 @@ Runs one statement and prints tab-separated rows, streaming, so `| head` stops
 early. The statement can come from an argument or stdin.
 
 ```sh
-cli-history sql --header "SELECT command, count(*) AS n, avg(duration_ms) AS avg_ms
+recall sql --header "SELECT command, count(*) AS n, avg(duration_ms) AS avg_ms
                           FROM commands GROUP BY command ORDER BY n DESC LIMIT 20"
-echo 'SELECT count(*) FROM commands' | cli-history sql
-cli-history sql --write "DELETE FROM commands WHERE command LIKE 'kubectl%'"
+echo 'SELECT count(*) FROM commands' | recall sql
+recall sql --write "DELETE FROM commands WHERE command LIKE 'kubectl%'"
 ```
 
 The database is opened read-only unless `--write` is given, in which case it is

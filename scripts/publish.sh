@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Publish dist/ artifacts to GitHub releases on kzsh/cli-history.
+# Publish dist/ artifacts to GitHub releases on kzsh/recall.
 #
 # Without --release: uploads unversioned artifacts to a rolling "latest"
 # GitHub release, replacing whatever was there. No versioned release entity is
@@ -32,7 +32,7 @@ cd "$(dirname "$0")/.."
 
 source scripts/targets.sh
 
-REPO="kzsh/cli-history"
+REPO="kzsh/recall"
 DIST="${DIST:-dist}"
 DO_RELEASE=false
 FORCE=false

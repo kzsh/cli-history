@@ -50,15 +50,15 @@ release *args:
 
 # Build and install into $BIN_DIR (default ~/bin).
 install: build
-    install -Dm755 {{ target }}/release/cli-history {{ bin_dir }}/cli-history
+    install -Dm755 {{ target }}/release/recall {{ bin_dir }}/recall
 
 # Print the SQLite build options the bundled amalgamation was compiled with.
 compile-options: build
     #!/usr/bin/env bash
     set -euo pipefail
     db="$(mktemp -d)/probe.db"
-    {{ target }}/release/cli-history --db "$db" log --exit-code 0 -- probe
-    {{ target }}/release/cli-history --db "$db" sql "SELECT * FROM pragma_compile_options"
+    {{ target }}/release/recall --db "$db" log --exit-code 0 -- probe
+    {{ target }}/release/recall --db "$db" sql "SELECT * FROM pragma_compile_options"
     rm -rf "$(dirname "$db")"
 
 # Ingest the legacy plaintext logs. Idempotent.
@@ -71,11 +71,11 @@ import glob='~/.logs/bash-history-*.log': build
         echo "no files matched {{ glob }}" >&2
         exit 1
     fi
-    {{ target }}/release/cli-history import "${files[@]}"
+    {{ target }}/release/recall import "${files[@]}"
 
 # Where the database lives.
 db-path: build
-    @{{ target }}/release/cli-history path
+    @{{ target }}/release/recall path
 
 clean:
     cargo clean
