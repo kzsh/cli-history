@@ -1,0 +1,9 @@
+# The 0.2.5 images are inconsistent: aarch64-unknown-linux-musl is built on
+# ubuntu:18.04, whose glibc 2.27 is too old to run build scripts compiled by a
+# current host toolchain. The main images are ubuntu:24.04.
+
+[target.x86_64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/x86_64-unknown-linux-musl:main"
+
+[target.aarch64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-musl:main"

@@ -177,3 +177,5 @@ Release profile: `opt-level = 3`, fat LTO, one codegen unit, `panic = "abort"`,
 FTS5, R-tree, extension loading, the deprecated API, UTF-16, SOUNDEX) and sets
 `SQLITE_UNTESTABLE`. Nothing there caps row counts, table sizes, expression depth
 or query complexity, and `SQLITE_ENABLE_STAT4` remains enabled.
+
+Cross-compiling and publishing binaries: [RELEASING.md](RELEASING.md).

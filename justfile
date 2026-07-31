@@ -35,6 +35,19 @@ lint:
 # Everything that has to pass before a change is done.
 check: lint test
 
+# Cross-compile the release targets into dist/. Needs Docker and cross.
+dist:
+    ./scripts/build.sh
+
+# Upload dist/ to the rolling `latest` GitHub release.
+publish:
+    ./scripts/publish.sh
+
+# Versioned GitHub release from dist/, plus a local git tag. Skips a version
+# that is already published; `just release --force` replaces it.
+release *args:
+    ./scripts/publish.sh --release {{ args }}
+
 # Build and install into $BIN_DIR (default ~/bin).
 install: build
     install -Dm755 {{ target }}/release/cli-history {{ bin_dir }}/cli-history
