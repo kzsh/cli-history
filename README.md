@@ -18,8 +18,14 @@ configured binary.
 
 Path resolution order:
 
-1. `--db PATH` or `$CLI_HISTORY_DB`
-2. `${XDG_DATA_HOME:-$HOME/.local/share}/cli-history/history.db`
+1. `--db PATH`
+2. `$CLI_HISTORY_DB`
+3. `$XDG_DATA_HOME/cli-history/history.db`
+4. `$HOME/.local/share/cli-history/history.db`
+
+`--db` is a global flag, valid before or within any subcommand. An unset or empty
+`XDG_DATA_HOME` falls through to `HOME`; with neither set, the command fails.
+Missing parent directories are created when the database is opened for writing.
 
 `cli-history path` prints the resolved location.
 
@@ -92,7 +98,7 @@ cli-history search --cwd . --limit 200   # one directory
 cli-history search --failed --since 12h  # non-zero exits
 cli-history search --exit-code 130       # interrupted commands
 cli-history search --succeeded --unique  # deduplicated, exit 0 only
-cli-history search --format tsv          # legacy tab-delimited fields
+cli-history search --format tsv          # tab-delimited fields
 ```
 
 Filters: positional substring `query`, `--cwd` (`.` resolves to the current
@@ -106,7 +112,7 @@ removes the limit and conflicts with `--limit`.
 | value     | output                                                            |
 | --------- | ----------------------------------------------------------------- |
 | `human`   | `timestamp  exit  duration  cwd  command`, default                |
-| `tsv`     | `timestamp \t cwd \t exit_code \t command`, the legacy log format  |
+| `tsv`     | `timestamp \t cwd \t exit_code \t command`                        |
 | `command` | the command line only                                             |
 
 `--unique` collapses repeated command lines to their most recent occurrence,
